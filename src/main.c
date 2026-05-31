@@ -15,63 +15,81 @@
 
 #define SECONDS_IN_DAY 86400
 
-ISR (INT0_vect);
-void handle_edit_mode(uint8_t minutes, uint8_t seconds, uint8_t tick);
+void handle_edit_mode(uint8_t blink_on);
 void handle_normal_mode(uint8_t minutes, uint8_t seconds, uint8_t tick);
 void clear_digit(void);
 void write_digit(uint8_t digit, uint8_t dp);
 void update_output(uint8_t data);
 void shift_out(uint8_t val);
 
-
-volatile uint8_t dig_selected = 0;
+volatile uint32_t system_millis = 0;
+volatile uint32_t last_tick_time = 0;
 volatile uint8_t edit_mode = 0;
+volatile uint8_t dig_selected = 0;
+volatile uint8_t digits[4] = {0, 0, 0, 0};
+volatile uint8_t minutes = 0;
+volatile uint8_t seconds = 0;
+
+uint32_t get_millis(void) {
+  uint32_t ms;
+  uint8_t sreg = SREG;
+  cli();
+  ms = system_millis;
+  SREG = sreg;
+  return ms;
+}
 
 int main(void) {
-  // NOTE: PD2 is used for INT0 now
-  // DDRD &= ~(1 << DDD2);
+  // Configure PD2 (INT0) and PD3 (INT1) as inputs
+  DDRD &= ~((1 << DDD2) | (1 << DDD3));
 
-  // Enable internal pull-up
-  // PORTD |= (1 << PORTD2);
+  // Enable internal pull-ups for PD2 and PD3
+  PORTD |= (1 << PORTD2) | (1 << PORTD3);
 
-  // // Configure INT0 trigger sense
-  // // Trigger INT0 on falling edge (set ISC01 bit to 1 and ISC00 bit to 0)
-  // EICRA |= (1 << ISC01);
-  // EICRA &= ~(1 << ISC00);
-  //
-  // // Enable INT0 in the External Interrupt Mask Register
-  // EIMSK = (1 << INT0);
-  //
-  // // Enable Global Interrupts
-  // sei();
+  // Configure INT0 and INT1 trigger sense to "Any logical change"
+  EICRA &= ~((1 << ISC01) | (1 << ISC11));
+  EICRA |= (1 << ISC00) | (1 << ISC10);
 
-  // Set SN74HC595N pints to output
+  // Enable INT0 and INT1 in the External Interrupt Mask Register
+  EIMSK |= (1 << INT0) | (1 << INT1);
+
+  // Configure Timer0 in CTC mode for 1ms system tick
+  TCCR0A = (1 << WGM01); // CTC mode
+  TCCR0B = (1 << CS01) | (1 << CS00); // Prescaler 64
+  OCR0A = 249; // 1ms tick limit (16MHz / 64 / 1000 - 1)
+  TIMSK0 |= (1 << OCIE0A); // Enable compare match interrupt
+
+  // Enable Global Interrupts
+  sei();
+
+  // Set SN74HC595N pins to output
   DDRD |= (1 << DATA_PIN) | (1 << LATCH_PIN) | (1 << CLOCK_PIN);
 
   // Set DIG pins to output
   DDRB |= (1 << DIG1) | (1 << DIG2) | (1 << DIG3) | (1 << DIG4);
 
-  uint8_t minutes = 0;
-  uint8_t seconds = 0;
   uint8_t tick = 0;
 
   while (1) {
-    tick ^= 0b1;
-
     if (edit_mode & 0b1) {
-      handle_edit_mode(minutes, seconds, tick);
+      uint32_t now = get_millis();
+      uint8_t blink_on = (now / 250) % 2;
+      handle_edit_mode(blink_on);
     } else {
-      seconds++;
+      uint32_t now = get_millis();
+      if (now - last_tick_time >= 1000) {
+        last_tick_time += 1000;
+        tick ^= 1;
 
-      if (seconds >= 60) {
-        seconds = 0;
-        minutes++;
+        seconds++;
+        if (seconds >= 60) {
+          seconds = 0;
+          minutes++;
+          if (minutes >= 60) {
+            minutes = 0;
+          }
+        }
       }
-
-      if (minutes >= 60) {
-        minutes = 0;
-      }
-
       handle_normal_mode(minutes, seconds, tick);
     }
   }
@@ -79,67 +97,117 @@ int main(void) {
   return 0;
 }
 
-ISR (INT0_vect) {
-  edit_mode ^= 0b1;
+ISR(TIMER0_COMPA_vect) {
+  system_millis++;
 }
 
-void handle_edit_mode(uint8_t min, uint8_t sec, uint8_t tick) {
-  uint8_t digits[4];
-  digits[0] = min / 10;
-  digits[1] = min % 10;
-  digits[2] = sec / 10;
-  digits[3] = sec % 10;
+volatile uint32_t int0_press_start = 0;
 
-  // Run multiplexing for ~500ms (62 frames * 8ms ≈ 500ms)
-  for (uint16_t refresh = 0; refresh < 62; refresh++) {
-    for (int i = 0; i < 4; i++) {
-
-      // BLINK LOGIC:
-      // If this is the selected digit AND tick is even, skip drawing it
-      if (i == dig_selected && (tick % 2 == 0)) {
-        PORTB = 0xFF; // Ensure digit is off
-        _delay_ms(2); // Keep timing consistent
-        continue;
+ISR(INT0_vect) {
+  if (!(PIND & (1 << PIND2))) {
+    // Falling edge: Button pressed
+    int0_press_start = system_millis;
+  } else {
+    // Rising edge: Button released
+    uint32_t duration = system_millis - int0_press_start;
+    if (duration >= 50) { // Debounce check
+      if (duration >= 600) {
+        // Long Press: Toggle edit mode
+        if (edit_mode) {
+          // Exit edit mode: sync digits back to minutes/seconds
+          minutes = digits[0] * 10 + digits[1];
+          seconds = digits[2] * 10 + digits[3];
+          edit_mode = 0;
+          last_tick_time = system_millis; // Prevent catch-up jump in clock time
+        } else {
+          // Enter edit mode: copy current time to digits
+          digits[0] = minutes / 10;
+          digits[1] = minutes % 10;
+          digits[2] = seconds / 10;
+          digits[3] = seconds % 10;
+          dig_selected = 0;
+          edit_mode = 1;
+        }
+      } else {
+        // Short Press: Increment digit if in edit mode
+        if (edit_mode) {
+          digits[dig_selected]++;
+          if (dig_selected == 0) { // Tens of minutes
+            if (digits[0] >= 6) digits[0] = 0;
+          } else if (dig_selected == 1) { // Ones of minutes
+            if (digits[1] >= 10) digits[1] = 0;
+          } else if (dig_selected == 2) { // Tens of seconds
+            if (digits[2] >= 6) digits[2] = 0;
+          } else if (dig_selected == 3) { // Ones of seconds
+            if (digits[3] >= 10) digits[3] = 0;
+          }
+        }
       }
-
-      // 1. Send segment data
-      write_digit(digits[i], 0);
-
-      // 2. Select digit (PB0-PB3)
-      PORTB = ~(1 << i);
-
-      // 3. POV Delay
-      _delay_ms(2);
-
-      // 4. Ghosting prevention
-      PORTB = 0xFF;
     }
   }
 }
 
-void handle_normal_mode(uint8_t min, uint8_t sec, uint8_t tick) {
-  uint8_t digits[4];
-  digits[0] = min / 10; // Tens of minutes
-  digits[1] = min % 10; // Ones of minutes
-  digits[2] = sec / 10; // Tens of seconds
-  digits[3] = sec % 10; // Ones of seconds
+volatile uint32_t int1_press_start = 0;
 
-  // Multiplexing cycle takes: 4 digits * 2ms delay = 8ms per frame.
-  // To show this for 1 second (1000ms), repeat ~125 times.
-  for (uint16_t refresh = 0; refresh < 125; refresh++) {
-    for (int i = 0; i < 4; i++) {
-      // 1. Send segment data
-      write_digit(digits[i], tick);
-
-      // 2. Select digit (PB0-PB3)
-      PORTB = ~(1 << i);
-
-      // 3. Small delay for brightness
-      _delay_ms(2);
-
-      // 4. Ghosting prevention
-      PORTB = 0xFF;
+ISR(INT1_vect) {
+  if (!(PIND & (1 << PIND3))) {
+    // Falling edge: Button pressed
+    int1_press_start = system_millis;
+  } else {
+    // Rising edge: Button released
+    uint32_t duration = system_millis - int1_press_start;
+    if (duration >= 50) { // Debounce
+      if (edit_mode) {
+        // Cycle active digit: 0 -> 1 -> 2 -> 3 -> 0
+        dig_selected = (dig_selected + 1) % 4;
+      }
     }
+  }
+}
+
+void handle_edit_mode(uint8_t blink_on) {
+  for (int i = 0; i < 4; i++) {
+    // BLINK LOGIC:
+    // If this is the selected digit AND blink is OFF, skip drawing it
+    if (i == dig_selected && !blink_on) {
+      PORTB = 0xFF; // Ensure digit is off
+      _delay_ms(2); // Keep timing consistent
+      continue;
+    }
+
+    // 1. Send segment data
+    write_digit(digits[i], 0);
+
+    // 2. Select digit (PB0-PB3)
+    PORTB = ~(1 << i);
+
+    // 3. POV Delay
+    _delay_ms(2);
+
+    // 4. Ghosting prevention
+    PORTB = 0xFF;
+  }
+}
+
+void handle_normal_mode(uint8_t min, uint8_t sec, uint8_t tick) {
+  uint8_t digits_to_show[4];
+  digits_to_show[0] = min / 10;
+  digits_to_show[1] = min % 10;
+  digits_to_show[2] = sec / 10;
+  digits_to_show[3] = sec % 10;
+
+  for (int i = 0; i < 4; i++) {
+    // 1. Send segment data
+    write_digit(digits_to_show[i], tick);
+
+    // 2. Select digit (PB0-PB3)
+    PORTB = ~(1 << i);
+
+    // 3. POV Delay
+    _delay_ms(2);
+
+    // 4. Ghosting prevention
+    PORTB = 0xFF;
   }
 }
 
