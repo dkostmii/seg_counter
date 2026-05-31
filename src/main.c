@@ -2,59 +2,77 @@
 #include <util/delay.h>
 #include <avr/interrupt.h>
 
-ISR (INT0_vect);
-void handle_edit_mode(uint8_t digit, uint8_t tick);
-void handle_normal_mode(uint8_t digit, uint8_t tick);
-void clear_digit(void);
-void write_digit(uint8_t digit);
+// Define SN74HC595N pins on Port D
+#define DATA_PIN    PD4 // DS (Serial Data)
+#define LATCH_PIN   PD5 // RCLK (Storage Register Clock)
+#define CLOCK_PIN   PD6 // SRCLK (Shift Register Clock)
 
+// Define digit pins for 5643AS-1
+#define DIG1        PB0
+#define DIG2        PB1
+#define DIG3        PB2
+#define DIG4        PB3
+
+#define SECONDS_IN_DAY 86400
+
+ISR (INT0_vect);
+void handle_edit_mode(uint8_t minutes, uint8_t seconds, uint8_t tick);
+void handle_normal_mode(uint8_t minutes, uint8_t seconds, uint8_t tick);
+void clear_digit(void);
+void write_digit(uint8_t digit, uint8_t dp);
+void update_output(uint8_t data);
+void shift_out(uint8_t val);
+
+
+volatile uint8_t dig_selected = 0;
 volatile uint8_t edit_mode = 0;
 
 int main(void) {
   // NOTE: PD2 is used for INT0 now
-  DDRD &= ~(1 << DDD2);
+  // DDRD &= ~(1 << DDD2);
 
   // Enable internal pull-up
-  PORTD |= (1 << PORTD2);
+  // PORTD |= (1 << PORTD2);
 
-  // Configure INT0 trigger sense
-  // Trigger INT0 on falling edge (set ISC01 bit to 1 and ISC00 bit to 0)
-  EICRA |= (1 << ISC01);
-  EICRA &= ~(1 << ISC00);
+  // // Configure INT0 trigger sense
+  // // Trigger INT0 on falling edge (set ISC01 bit to 1 and ISC00 bit to 0)
+  // EICRA |= (1 << ISC01);
+  // EICRA &= ~(1 << ISC00);
+  //
+  // // Enable INT0 in the External Interrupt Mask Register
+  // EIMSK = (1 << INT0);
+  //
+  // // Enable Global Interrupts
+  // sei();
 
-  // Enable INT0 in the External Interrupt Mask Register
-  EIMSK = (1 << INT0);
+  // Set SN74HC595N pints to output
+  DDRD |= (1 << DATA_PIN) | (1 << LATCH_PIN) | (1 << CLOCK_PIN);
 
-  // Enable Global Interrupts
-  sei();
+  // Set DIG pins to output
+  DDRB |= (1 << DIG1) | (1 << DIG2) | (1 << DIG3) | (1 << DIG4);
 
-  // Set all the segment pins to output
-  DDRD |= (1 << DDD3); // b
-  DDRD |= (1 << DDD4); // c
-  DDRD |= (1 << DDD5); // d
-  DDRD |= (1 << DDD6); // e
-  DDRD |= (1 << DDD7); // f
-
-  DDRB |= (1 << DDB0); // g
-  DDRB |= (1 << DDB1); // DP
-  DDRB |= (1 << DDB2); // a
-
-  uint8_t digit = 0;
+  uint8_t minutes = 0;
+  uint8_t seconds = 0;
   uint8_t tick = 0;
 
   while (1) {
     tick ^= 0b1;
 
     if (edit_mode & 0b1) {
-      handle_edit_mode(digit, tick);
+      handle_edit_mode(minutes, seconds, tick);
     } else {
-      if (digit < 9) {
-        digit++;
-      } else {
-        digit = 0;
+      seconds++;
+
+      if (seconds >= 60) {
+        seconds = 0;
+        minutes++;
       }
 
-      handle_normal_mode(digit, tick);
+      if (minutes >= 60) {
+        minutes = 0;
+      }
+
+      handle_normal_mode(minutes, seconds, tick);
     }
   }
 
@@ -65,156 +83,150 @@ ISR (INT0_vect) {
   edit_mode ^= 0b1;
 }
 
-void handle_edit_mode(uint8_t digit, uint8_t tick) {
-  // Keep DP on
-  PORTB |= (1 << PORTB1);
+void handle_edit_mode(uint8_t min, uint8_t sec, uint8_t tick) {
+  uint8_t digits[4];
+  digits[0] = min / 10;
+  digits[1] = min % 10;
+  digits[2] = sec / 10;
+  digits[3] = sec % 10;
 
-  if (tick & 0b1) {
-    write_digit(digit);
-  } else {
-    clear_digit();
+  // Run multiplexing for ~500ms (62 frames * 8ms ≈ 500ms)
+  for (uint16_t refresh = 0; refresh < 62; refresh++) {
+    for (int i = 0; i < 4; i++) {
+
+      // BLINK LOGIC:
+      // If this is the selected digit AND tick is even, skip drawing it
+      if (i == dig_selected && (tick % 2 == 0)) {
+        PORTB = 0xFF; // Ensure digit is off
+        _delay_ms(2); // Keep timing consistent
+        continue;
+      }
+
+      // 1. Send segment data
+      write_digit(digits[i], 0);
+
+      // 2. Select digit (PB0-PB3)
+      PORTB = ~(1 << i);
+
+      // 3. POV Delay
+      _delay_ms(2);
+
+      // 4. Ghosting prevention
+      PORTB = 0xFF;
+    }
   }
-
-  _delay_ms(500);
 }
 
-void handle_normal_mode(uint8_t digit, uint8_t tick) {
-  write_digit(digit);
+void handle_normal_mode(uint8_t min, uint8_t sec, uint8_t tick) {
+  uint8_t digits[4];
+  digits[0] = min / 10; // Tens of minutes
+  digits[1] = min % 10; // Ones of minutes
+  digits[2] = sec / 10; // Tens of seconds
+  digits[3] = sec % 10; // Ones of seconds
 
-  if (tick & 0b1) {
-    PORTB |= (1 << PORTB1);
-  } else {
-    PORTB &= ~(1 << PORTB1);
+  // Multiplexing cycle takes: 4 digits * 2ms delay = 8ms per frame.
+  // To show this for 1 second (1000ms), repeat ~125 times.
+  for (uint16_t refresh = 0; refresh < 125; refresh++) {
+    for (int i = 0; i < 4; i++) {
+      // 1. Send segment data
+      write_digit(digits[i], tick);
+
+      // 2. Select digit (PB0-PB3)
+      PORTB = ~(1 << i);
+
+      // 3. Small delay for brightness
+      _delay_ms(2);
+
+      // 4. Ghosting prevention
+      PORTB = 0xFF;
+    }
   }
-
-  _delay_ms(1000);
 }
+
 
 void clear_digit(void) {
-  PORTD &= ~(1 << PORTD3);
-  PORTD &= ~(1 << PORTD4);
-  PORTD &= ~(1 << PORTD5);
-  PORTD &= ~(1 << PORTD6);
-  PORTD &= ~(1 << PORTD7);
-  PORTB &= ~(1 << PORTB0);
-  PORTB &= ~(1 << PORTB2);
+  update_output(0b00000000);
 }
 
-void write_digit(uint8_t digit) {
-  if (digit < 0) {
-    digit *= -1;
-  }
-
+void write_digit(uint8_t digit, uint8_t dp) {
   if (digit > 9) {
     digit = 0;
   }
 
-  // NOTE: PD2 is used for INT0 now
+  if (dp > 0) {
+    dp = 0b1;
+  }
+
   switch (digit) {
     case 0:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD4);
-      PORTD |= (1 << PORTD5);
-      PORTD |= (1 << PORTD6);
-      PORTD |= (1 << PORTD7);
-      PORTB |= (1 << PORTB2);
+      update_output(0b11111100 | dp);
 
-      PORTB &= ~(1 << PORTB0);
       break;
     case 1:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD4);
+      update_output(0b01100000 | dp);
 
-      PORTD &= ~(1 << PORTD5);
-      PORTD &= ~(1 << PORTD6);
-      PORTD &= ~(1 << PORTD7);
-      PORTB &= ~(1 << PORTB0);
-      PORTB &= ~(1 << PORTB2);
       break;
     case 2:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD5);
-      PORTD |= (1 << PORTD6);
-      PORTB |= (1 << PORTB0);
-      PORTB |= (1 << PORTB2);
+      update_output(0b11011010 | dp);
 
-      PORTD &= ~(1 << PORTD4);
-      PORTD &= ~(1 << PORTD7);
       break;
     case 3:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD4);
-      PORTD |= (1 << PORTD5);
-      PORTB |= (1 << PORTB0);
-      PORTB |= (1 << PORTB2);
+      update_output(0b11110010 | dp);
 
-      PORTD &= ~(1 << PORTD6);
-      PORTD &= ~(1 << PORTD7);
       break;
     case 4:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD4);
-      PORTD |= (1 << PORTD7);
-      PORTB |= (1 << PORTB0);
+      update_output(0b01100110 | dp);
 
-      PORTD &= ~(1 << PORTD5);
-      PORTD &= ~(1 << PORTD6);
-      PORTB &= ~(1 << PORTB2);
       break;
     case 5:
-      PORTD |= (1 << PORTD4);
-      PORTD |= (1 << PORTD5);
-      PORTD |= (1 << PORTD7);
-      PORTB |= (1 << PORTB0);
-      PORTB |= (1 << PORTB2);
+      update_output(0b10110110 | dp);
 
-      PORTD &= ~(1 << PORTD3);
-      PORTD &= ~(1 << PORTD6);
       break;
     case 6:
-      PORTD |= (1 << PORTD4);
-      PORTD |= (1 << PORTD5);
-      PORTD |= (1 << PORTD7);
-      PORTB |= (1 << PORTB0);
-      PORTD |= (1 << PORTD6);
-      PORTB |= (1 << PORTB2);
+      update_output(0b10111110 | dp);
 
-      PORTD &= ~(1 << PORTD3);
       break;
     case 7:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD4);
-      PORTB |= (1 << PORTB2);
-
-      PORTD &= ~(1 << PORTD5);
-      PORTD &= ~(1 << PORTD6);
-      PORTD &= ~(1 << PORTD7);
-      PORTB &= ~(1 << PORTB0);
+      update_output(0b11100000 | dp);
 
       break;
     case 8:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD4);
-      PORTD |= (1 << PORTD5);
-      PORTD |= (1 << PORTD7);
-      PORTD |= (1 << PORTD6);
-      PORTB |= (1 << PORTB0);
-      PORTB |= (1 << PORTB2);
+      update_output(0b11111110 | dp);
 
       break;
     case 9:
-      PORTD |= (1 << PORTD3);
-      PORTD |= (1 << PORTD4);
-      PORTD |= (1 << PORTD5);
-      PORTD |= (1 << PORTD7);
-      PORTB |= (1 << PORTB0);
-      PORTB |= (1 << PORTB2);
+      update_output(0b11110110 | dp);
 
-      PORTD &= ~(1 << PORTD6);
       break;
     default:
       clear_digit();
 
       break;
+  }
+}
+
+void update_output(uint8_t data) {
+  // 1. Pull Latch Low
+  PORTD &= ~(1 << LATCH_PIN);
+
+  // 2. Shift the bits out
+  shift_out(data);
+
+  // 3. Pull Latch High to update physical outputs (Q0-Q7)
+  PORTD |= (1 << LATCH_PIN);
+}
+
+void shift_out(uint8_t val) {
+  for (uint8_t i = 0; i < 8; i++) {
+    // Set DATA_PIN high or low based on the least significant bit (LSBFIRST)
+    if (val & (1 << i)) {
+      PORTD |= (1 << DATA_PIN);
+    } else {
+      PORTD &= ~(1 << DATA_PIN);
+    }
+
+    // Pulse the CLOCK_PIN (SRCLK)
+    PORTD |= (1 << CLOCK_PIN);
+    PORTD &= ~(1 << CLOCK_PIN);
   }
 }

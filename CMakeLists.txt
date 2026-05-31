@@ -54,6 +54,6 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
 # --- Optional: Add upload target (needs avrdude) ---
 find_program(AVRDUDE avrdude)
 add_custom_target(upload
-    COMMAND ${AVRDUDE} -c arduino -p ${MCU} -P /dev/tty.usbserial-14330 -b 115200 -U flash:w:${PROJECT_NAME}.hex
+    COMMAND ${AVRDUDE} -c arduino -p ${MCU} -P /dev/tty.usbserial-14430 -b 115200 -U flash:w:${PROJECT_NAME}.hex
     DEPENDS ${PROJECT_NAME}.hex
 )
