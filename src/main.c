@@ -16,7 +16,7 @@
 #define SECONDS_IN_DAY 86400
 
 void handle_edit_mode(uint8_t blink_on);
-void handle_normal_mode(uint8_t minutes, uint8_t seconds, uint8_t tick);
+void handle_normal_mode(uint8_t hr, uint8_t min, uint8_t tick);
 void clear_digit(void);
 void write_digit(uint8_t digit, uint8_t dp);
 void update_output(uint8_t data);
@@ -27,6 +27,7 @@ volatile uint32_t last_tick_time = 0;
 volatile uint8_t edit_mode = 0;
 volatile uint8_t dig_selected = 0;
 volatile uint8_t digits[4] = {0, 0, 0, 0};
+volatile uint8_t hours = 0;
 volatile uint8_t minutes = 0;
 volatile uint8_t seconds = 0;
 
@@ -87,10 +88,14 @@ int main(void) {
           minutes++;
           if (minutes >= 60) {
             minutes = 0;
+            hours++;
+            if (hours >= 24) {
+              hours = 0;
+            }
           }
         }
       }
-      handle_normal_mode(minutes, seconds, tick);
+      handle_normal_mode(hours, minutes, tick);
     }
   }
 
@@ -115,16 +120,16 @@ ISR(INT0_vect) {
         // Long Press: Toggle edit mode
         if (edit_mode) {
           // Exit edit mode: sync digits back to minutes/seconds
-          minutes = digits[0] * 10 + digits[1];
-          seconds = digits[2] * 10 + digits[3];
+          hours = digits[0] * 10 + digits[1];
+          minutes = digits[2] * 10 + digits[3];
           edit_mode = 0;
           last_tick_time = system_millis; // Prevent catch-up jump in clock time
         } else {
           // Enter edit mode: copy current time to digits
-          digits[0] = minutes / 10;
-          digits[1] = minutes % 10;
-          digits[2] = seconds / 10;
-          digits[3] = seconds % 10;
+          digits[0] = hours / 10;
+          digits[1] = hours % 10;
+          digits[2] = minutes / 10;
+          digits[3] = minutes % 10;
           dig_selected = 0;
           edit_mode = 1;
         }
@@ -132,13 +137,15 @@ ISR(INT0_vect) {
         // Short Press: Increment digit if in edit mode
         if (edit_mode) {
           digits[dig_selected]++;
-          if (dig_selected == 0) { // Tens of minutes
-            if (digits[0] >= 6) digits[0] = 0;
-          } else if (dig_selected == 1) { // Ones of minutes
+          if (dig_selected == 0) { // Tens of hours
+            if (digits[0] == 2 && digits[1] >= 4) digits[0] = 0;
+            if (digits[0] >= 3) digits[0] = 0;
+          } else if (dig_selected == 1) { // Ones of hours
+            if (digits[0] == 2 && digits[1] >= 4) digits[1] = 0;
             if (digits[1] >= 10) digits[1] = 0;
-          } else if (dig_selected == 2) { // Tens of seconds
+          } else if (dig_selected == 2) { // Tens of minutes
             if (digits[2] >= 6) digits[2] = 0;
-          } else if (dig_selected == 3) { // Ones of seconds
+          } else if (dig_selected == 3) { // Ones of minutes
             if (digits[3] >= 10) digits[3] = 0;
           }
         }
@@ -189,12 +196,12 @@ void handle_edit_mode(uint8_t blink_on) {
   }
 }
 
-void handle_normal_mode(uint8_t min, uint8_t sec, uint8_t tick) {
+void handle_normal_mode(uint8_t hr, uint8_t min, uint8_t tick) {
   uint8_t digits_to_show[4];
-  digits_to_show[0] = min / 10;
-  digits_to_show[1] = min % 10;
-  digits_to_show[2] = sec / 10;
-  digits_to_show[3] = sec % 10;
+  digits_to_show[0] = hr / 10;
+  digits_to_show[1] = hr % 10;
+  digits_to_show[2] = min / 10;
+  digits_to_show[3] = min % 10;
 
   for (int i = 0; i < 4; i++) {
     // 1. Send segment data
